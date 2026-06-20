@@ -2,7 +2,8 @@ import { useMemo } from 'react'
 import { useGameStore } from '@/store/gameStore'
 import type { Player } from '@/types/game'
 import { STATUS_EFFECT_INFO } from '@/types/game'
-import { calculateThreatScore, isDyingPlayer } from './TrialStats'
+import { calculateThreatScore, isDyingPlayer, getTotalPendingPoisonDamage } from './TrialStats'
+import type { PoisonStackLike } from './TrialStats'
 
 interface PlayerCardProps {
   player: Player
@@ -19,7 +20,7 @@ export default function PlayerCard({ player, onClick }: PlayerCardProps) {
   const currentTurn = useGameStore((s) => s.currentTurn)
   const poisonDefs = useGameStore((s) => s.poisonDefinitions)
 
-  const { threat, isDying } = useMemo(() => {
+  const { threat, isDying, mergedStackCount } = useMemo(() => {
     const targetCounts = new Map<string, number>()
     for (const snap of snapshots) {
       for (const cmd of snap.commands) {
@@ -34,14 +35,27 @@ export default function PlayerCard({ player, onClick }: PlayerCardProps) {
       }
     }
 
+    const seenKeys = new Set(player.poisonStacks.map((s) => `${s.poisonType}|${s.source}|${s.triggerTurn}|${s.doses}`))
+    let extraCount = 0
+    for (const rec of poisonRecords) {
+      if (rec.isSettled || rec.targetId !== player.id) continue
+      const key = `${rec.poisonType}|${rec.attackerName}|${rec.triggerTurn}|${rec.doses}`
+      if (!seenKeys.has(key)) {
+        extraCount += 1
+        seenKeys.add(key)
+      }
+    }
+
     return {
       threat: calculateThreatScore(player, {
         totalPoisonAttacks: poisonRecords.length,
         targetCounts,
         currentTurn,
         poisonDefs,
+        poisonRecords,
       }),
-      isDying: isDyingPlayer(player, poisonDefs, currentTurn),
+      isDying: isDyingPlayer(player, poisonDefs, currentTurn, poisonRecords),
+      mergedStackCount: player.poisonStacks.length + extraCount,
     }
   }, [player, poisonRecords, commands, snapshots, currentTurn, poisonDefs])
 
@@ -142,9 +156,9 @@ export default function PlayerCard({ player, onClick }: PlayerCardProps) {
 
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          {player.poisonStacks.length > 0 && (
+          {mergedStackCount > 0 && (
             <span className="text-mystic-50 text-xs font-medium">
-              ☠️ ×{player.poisonStacks.length}
+              ☠️ ×{mergedStackCount}
             </span>
           )}
           <span className="text-bone-400 text-[10px]">

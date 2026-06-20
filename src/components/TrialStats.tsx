@@ -9,11 +9,45 @@ export interface ThreatScoreResult {
   level: 'critical' | 'high' | 'medium' | 'low'
 }
 
+export interface PoisonStackLike {
+  poisonType: string
+  doses: number
+  injectedAt: number
+  triggerTurn: number
+  source: string
+}
+
+function mergePoisonStacks(
+  player: Player,
+  poisonRecords: ReturnType<typeof useGameStore.getState>['poisonRecords']
+): PoisonStackLike[] {
+  const merged: PoisonStackLike[] = [...player.poisonStacks]
+  const seenKeys = new Set(player.poisonStacks.map((s) => `${s.poisonType}|${s.source}|${s.triggerTurn}|${s.doses}`))
+
+  for (const rec of poisonRecords) {
+    if (rec.isSettled) continue
+    if (rec.targetId !== player.id) continue
+    const key = `${rec.poisonType}|${rec.attackerName}|${rec.triggerTurn}|${rec.doses}`
+    if (!seenKeys.has(key)) {
+      merged.push({
+        poisonType: rec.poisonType,
+        doses: rec.doses,
+        injectedAt: rec.injectedAt,
+        triggerTurn: rec.triggerTurn,
+        source: rec.attackerName,
+      })
+      seenKeys.add(key)
+    }
+  }
+  return merged
+}
+
 export function calculateThreatScore(player: Player, context: {
   totalPoisonAttacks: number
   targetCounts: Map<string, number>
   currentTurn: number
   poisonDefs: ReturnType<typeof useGameStore.getState>['poisonDefinitions']
+  poisonRecords: ReturnType<typeof useGameStore.getState>['poisonRecords']
 }): ThreatScoreResult {
   if (!player.isAlive) {
     return { playerId: player.id, score: 0, level: 'low' }
@@ -32,7 +66,8 @@ export function calculateThreatScore(player: Player, context: {
 
   score += Math.min(player.agility * 2, 15)
 
-  const pendingDamage = player.poisonStacks.reduce((acc, stack) => {
+  const allStacks = mergePoisonStacks(player, context.poisonRecords)
+  const pendingDamage = allStacks.reduce((acc, stack) => {
     const def = context.poisonDefs.find((d) => d.id === stack.poisonType)
     return acc + (def ? def.damagePerDose * stack.doses : 0)
   }, 0)
@@ -53,13 +88,19 @@ export function calculateThreatScore(player: Player, context: {
   return { playerId: player.id, score, level }
 }
 
-export function isDyingPlayer(player: Player, poisonDefs: ReturnType<typeof useGameStore.getState>['poisonDefinitions'], currentTurn: number): boolean {
+export function isDyingPlayer(
+  player: Player,
+  poisonDefs: ReturnType<typeof useGameStore.getState>['poisonDefinitions'],
+  currentTurn: number,
+  poisonRecords?: ReturnType<typeof useGameStore.getState>['poisonRecords']
+): boolean {
   if (!player.isAlive) return false
 
   const hpRatio = player.hp / player.maxHp
   if (hpRatio <= 0.25) return true
 
-  const imminentDamage = player.poisonStacks.reduce((acc, stack) => {
+  const allStacks = poisonRecords ? mergePoisonStacks(player, poisonRecords) : player.poisonStacks
+  const imminentDamage = allStacks.reduce((acc, stack) => {
     if (stack.triggerTurn > currentTurn + 1) return acc
     const def = poisonDefs.find((d) => d.id === stack.poisonType)
     if (!def) return acc
@@ -72,11 +113,23 @@ export function isDyingPlayer(player: Player, poisonDefs: ReturnType<typeof useG
   return false
 }
 
+export function getTotalPendingPoisonDamage(
+  player: Player,
+  poisonDefs: ReturnType<typeof useGameStore.getState>['poisonDefinitions'],
+  poisonRecords: ReturnType<typeof useGameStore.getState>['poisonRecords']
+): number {
+  return mergePoisonStacks(player, poisonRecords).reduce((acc, s) => {
+    const def = poisonDefs.find((d) => d.id === s.poisonType)
+    return acc + (def ? def.damagePerDose * s.doses : 0)
+  }, 0)
+}
+
 export default function TrialStats() {
   const players = useGameStore((s) => s.players)
   const commands = useGameStore((s) => s.commands)
   const poisonRecords = useGameStore((s) => s.poisonRecords)
   const currentTurn = useGameStore((s) => s.currentTurn)
+  const currentPhase = useGameStore((s) => s.currentPhase)
   const poisonDefs = useGameStore((s) => s.poisonDefinitions)
   const snapshots = useGameStore((s) => s.snapshots)
 
@@ -90,18 +143,21 @@ export default function TrialStats() {
 
     const unsettledPoisonCount = poisonRecords.filter((r) => !r.isSettled).length
 
-    let consumedApFromCommands = 0
-    for (const snap of snapshots) {
-      consumedApFromCommands += snap.commands.reduce((acc, c) => acc + c.cost, 0)
-    }
-    consumedApFromCommands += commands.reduce((acc, c) => acc + c.cost, 0)
+    const phaseIsComplete = currentPhase === 'complete'
 
-    const maxApTotal = players.reduce((acc, p) => acc + p.maxActionPoints, 0)
-    const totalTurnsWithAp = Math.max(currentTurn, snapshots.length)
-    const totalApAvailable = maxApTotal * totalTurnsWithAp
+    const consumedApFromSnapshots = snapshots.reduce(
+      (acc, snap) => acc + snap.commands.reduce((a, c) => a + c.cost, 0),
+      0
+    )
+    const consumedApFromCurrent = phaseIsComplete ? 0 : commands.reduce((acc, c) => acc + c.cost, 0)
+    const consumedApFromCommands = consumedApFromSnapshots + consumedApFromCurrent
+
+    const totalTurnsElapsed = snapshots.length
+    const aliveMaxApTotal = alivePlayers.reduce((acc, p) => acc + p.maxActionPoints, 0)
+    const totalApAvailable = aliveMaxApTotal * Math.max(totalTurnsElapsed, 0)
     const currentRemainingAp = alivePlayers.reduce((acc, p) => acc + p.actionPoints, 0)
     let totalConsumedAp = consumedApFromCommands
-    if (totalTurnsWithAp > 0) {
+    if (totalTurnsElapsed > 0) {
       totalConsumedAp = Math.max(totalConsumedAp, totalApAvailable - currentRemainingAp)
     }
 
@@ -113,9 +169,11 @@ export default function TrialStats() {
         }
       }
     }
-    for (const cmd of commands) {
-      if (cmd.target && cmd.targetName) {
-        targetCounts.set(cmd.targetName, (targetCounts.get(cmd.targetName) ?? 0) + 1)
+    if (!phaseIsComplete) {
+      for (const cmd of commands) {
+        if (cmd.target && cmd.targetName) {
+          targetCounts.set(cmd.targetName, (targetCounts.get(cmd.targetName) ?? 0) + 1)
+        }
       }
     }
 
@@ -126,7 +184,7 @@ export default function TrialStats() {
       }
     }
 
-    const dyingPlayers = alivePlayers.filter((p) => isDyingPlayer(p, poisonDefs, currentTurn))
+    const dyingPlayers = alivePlayers.filter((p) => isDyingPlayer(p, poisonDefs, currentTurn, poisonRecords))
 
     const threatScores = players.map((p) =>
       calculateThreatScore(p, {
@@ -134,6 +192,7 @@ export default function TrialStats() {
         targetCounts,
         currentTurn,
         poisonDefs,
+        poisonRecords,
       })
     )
 
@@ -150,7 +209,7 @@ export default function TrialStats() {
       threatScores,
       targetCounts,
     }
-  }, [players, commands, poisonRecords, currentTurn, poisonDefs, snapshots])
+  }, [players, commands, poisonRecords, currentTurn, currentPhase, poisonDefs, snapshots])
 
   const StatItem = ({
     icon,
@@ -345,10 +404,7 @@ export default function TrialStats() {
           <div className="flex flex-wrap gap-2">
             {stats.dyingPlayers.map((p) => {
               const hpRatio = p.hp / p.maxHp
-              const totalPoisonDamage = p.poisonStacks.reduce((acc, s) => {
-                const def = poisonDefs.find((d) => d.id === s.poisonType)
-                return acc + (def ? def.damagePerDose * s.doses : 0)
-              }, 0)
+              const totalPoisonDamage = getTotalPendingPoisonDamage(p, poisonDefs, poisonRecords)
               return (
                 <div
                   key={p.id}
